@@ -40,16 +40,13 @@ type KVServer struct {
 	me      int
 	dataDir string
 	dead    int32
-	dedup map[Xid]string    // xid - value. To make sure no double results occur
+	dedup   map[Xid]string // xid - value. To make sure no double results occur
 
 	votedFor int
-
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
 }
-
-
 
 /*
 MakeKVServer constructs this server. It must restore from dataDir if
@@ -65,10 +62,6 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 	kv.dedup = map[Xid]string{}
 
 	kv.mu = sync.Mutex{}
-
-	if (leader == nil) {
-		leader = 
-	}
 }
 
 /*
