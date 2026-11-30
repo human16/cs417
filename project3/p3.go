@@ -16,10 +16,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net"
 	"net/rpc"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 /*
@@ -34,15 +37,59 @@ constructing a new one with the same dataDir and the same peers
 list.
 */
 
+type dedupEntry struct {
+	Seq   Seq
+	Value string // Get result, or prior value for Append
+	Err   Err
+}
+
+type Role int
+
+const (
+	Follower Role = iota
+	Candidate
+	Leader
+)
+
+type LogEntry struct {
+	Term int
+	Op   ClientArgs
+}
+
+type applyResult struct {
+	ClerkId ClerkId
+	Seq     Seq
+	Value   string
+	Err     Err
+}
+
 type KVServer struct {
 	mu      sync.Mutex
 	peers   []string
 	me      int
 	dataDir string
 	dead    int32
-	dedup   map[Xid]string // xid - value. To make sure no double results occur
 
-	votedFor int
+	data  map[string]string
+	dedup map[ClerkId]dedupEntry // latest (Seq, result) per clerk, for at-most-once
+
+	// Persistent: saved to dataDir
+	currentTerm int
+	votedFor    int        // candidate voted for this term, -1 = none
+	log         []LogEntry // log[0] is a dummy entry, real entries start at 1
+
+	// Volatile
+	role        Role      // Follower, Candidate, or Leader
+	commitIndex int       // highest log index known to be on a majority
+	lastApplied int       // highest index actually executed (applied) against data and dedup
+	lastHeard   time.Time // last time heard from a valid leader or granted a vote
+
+	// Leader only (reset on each election win)
+	nextIndex  []int // guess of the next log index to send to peer i
+	matchIndex []int // highest log index known to be replicated on peer i
+
+	// Lets ClientRequest wait for its log index to be applied
+	waiters map[int]chan applyResult //
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
@@ -54,14 +101,24 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	_, _, _ = peers, me, dataDir
+	// _, _, _ = peers, me, dataDir
 	// panic("not implemented yet")
 
-	kv := KVServer{peers: peers, me: me, dataDir: dataDir}
+	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
 	kv.dead = 0
-	kv.dedup = map[Xid]string{}
-
+	kv.dedup = map[ClerkId]dedupEntry{}
+	kv.data = map[string]string{}
 	kv.mu = sync.Mutex{}
+	kv.votedFor = -1
+	kv.currentTerm = 0
+	kv.log = []LogEntry{{Term: 0}} // dummy entry at index 0
+	kv.role = Follower
+	kv.lastHeard = time.Now()
+	kv.waiters = map[int]chan applyResult{}
+
+	// I think more needs to be done here like some goroutines not sure yet though
+
+	return kv
 }
 
 /*
@@ -194,10 +251,28 @@ func die(msg string) {
 
 /* net.Listen on tcp addr, loop over rpc.Accept. */
 func serveForever(addr string) {
-	panic("not implemented yet")
+	// panic("not implemented yet")
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		die("listen failed: " + err.Error())
+	}
+
+	rpc.Accept(listener)
 }
 
 /* Split a comma separated string, trim whitespace. */
 func splitCSV(s string) []string {
-	panic("not implemented yet")
+	// panic("not implemented yet")
+
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+
+	return out
 }
