@@ -22,8 +22,12 @@ package main
 
 import (
 	"math/rand"
+	"net"
+	"net/rpc"
+	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,6 +37,15 @@ const (
 	perfSeconds  = 10
 	perfLR       = 0.01
 	perfClusterN = 3
+
+	/*
+	   The cluster binds perfBasePort, +1 and +2 on localhost. iLab is
+	   shared, so these may already be taken by another student or by
+	   your own earlier run that has not exited yet. If the test fails
+	   with a listen error, change perfBasePort to another free port
+	   above 1024 and run again. This is the one value in this file you
+	   are allowed to edit; it does not affect your score.
+	*/
 	perfBasePort = 19100
 )
 
@@ -102,9 +115,18 @@ func TestPerf(t *testing.T) {
 }
 
 /*
-Helpers the grader substitutes for the official run. We provide
-stubs so go build succeeds on the skeleton; they panic or skip if
-called locally.
+Live three server cluster, in process. Each server is built with
+MakeKVServer and registered on its OWN rpc.Server: three KVServers
+in one process would collide on the service name if they shared
+rpc.DefaultServer.
+
+CommitCount is optional. If your server implements
+
+    func (kv *KVServer) CommitCount() int
+
+returning the number of entries it has committed, you get a real
+commits_per_sec. If it does not, that figure reads 0.0 and the SGD
+rate is still measured.
 */
 
 type perfCluster interface {
@@ -112,9 +134,95 @@ type perfCluster interface {
 	Kill()
 }
 
+type commitCounter interface {
+	CommitCount() int
+}
+
+type liveCluster struct {
+	servers   []*KVServer
+	listeners []net.Listener
+	dirs      []string
+	done      int32
+}
+
+func (c *liveCluster) CommitCount() int {
+	n := 0
+	for _, kv := range c.servers {
+		if cc, ok := interface{}(kv).(commitCounter); ok {
+			n += cc.CommitCount()
+		}
+	}
+	return n
+}
+
+func (c *liveCluster) Kill() {
+	atomic.StoreInt32(&c.done, 1)
+	for _, kv := range c.servers {
+		if kv != nil {
+			kv.Kill()
+		}
+	}
+	for _, l := range c.listeners {
+		if l != nil {
+			l.Close()
+		}
+	}
+	for _, d := range c.dirs {
+		os.RemoveAll(d)
+	}
+}
+
 func startPerfCluster(t *testing.T, peers []string) perfCluster {
-	t.Skip("perf harness is provided by the grader; skipping in local runs")
-	return nil
+	c := &liveCluster{}
+
+	for i, addr := range peers {
+		dir, err := os.MkdirTemp("", "p3perf")
+		if err != nil {
+			c.Kill()
+			t.Fatalf("mkdtemp: %v", err)
+		}
+		c.dirs = append(c.dirs, dir)
+
+		kv := MakeKVServer(peers, i, dir)
+		if kv == nil {
+			c.Kill()
+			t.Fatalf("MakeKVServer returned nil for peer %d", i)
+		}
+		c.servers = append(c.servers, kv)
+
+		srv := rpc.NewServer()
+		if err := srv.Register(kv); err != nil {
+			c.Kill()
+			t.Fatalf("register peer %d: %v", i, err)
+		}
+
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			c.Kill()
+			t.Fatalf("listen %s: %v\n"+
+				"The port is in use. Change perfBasePort near the top of "+
+				"this file to another free port above 1024 and run again.",
+				addr, err)
+		}
+		c.listeners = append(c.listeners, l)
+
+		go func(srv *rpc.Server, l net.Listener) {
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					if atomic.LoadInt32(&c.done) != 0 {
+						return
+					}
+					continue
+				}
+				go srv.ServeConn(conn)
+			}
+		}(srv, l)
+	}
+
+	/* give elections a moment to settle before the workload starts */
+	time.Sleep(time.Second)
+	return c
 }
 
 func parseVec(s string, dim int) []float64 {
