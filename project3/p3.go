@@ -14,8 +14,10 @@ is your design.
 package main
 
 import (
+	"encoding/gob"
 	"flag"
 	"fmt"
+	"math/rand"
 	"net"
 	"net/rpc"
 	"os"
@@ -56,6 +58,32 @@ type LogEntry struct {
 	Op   ClientArgs
 }
 
+type RequestVoteArgs struct {
+	Term         int
+	CandidateId  int
+	LastLogIndex int
+	LastLogTerm  int
+}
+
+type RequestVoteReply struct {
+	Term        int
+	VoteGranted bool
+}
+
+type AppendEntriesArgs struct {
+	Term         int
+	LeaderId     int
+	PrevLogIndex int
+	PrevLogTerm  int
+	Entries      []LogEntry
+	LeaderCommit int
+}
+
+type AppendEntriesReply struct {
+	Term    int
+	Success bool
+}
+
 type applyResult struct {
 	ClerkId ClerkId
 	Seq     Seq
@@ -85,14 +113,327 @@ type KVServer struct {
 	lastHeard   time.Time // last time heard from a valid leader or granted a vote
 
 	// Leader only (reset on each election win)
-	nextIndex  []int // guess of the next log index to send to peer i
-	matchIndex []int // highest log index known to be replicated on peer i
+	nextLogIndex  []int // next log index leader thinks needs to be sent to peer i
+	matchLogIndex []int // highest log index known to be replicated on peer i
 
-	// Lets ClientRequest wait for its log index to be applied
-	waiters map[int]chan applyResult //
+	waiters map[int]chan applyResult // Lets ClientRequest wait for its log index to be applied
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
+}
+
+// save three variables to the disk
+func (kv *KVServer) persist() {
+	f, err := os.Create(kv.dataDir + "/state")
+	if err != nil {
+		panic(err)
+	}
+
+	e := gob.NewEncoder(f)
+	e.Encode(kv.currentTerm)
+	e.Encode(kv.votedFor)
+	e.Encode(kv.log)
+	f.Sync() // force the data onto the disk
+	f.Close()
+}
+
+func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool {
+	conn, err := net.DialTimeout("tcp", kv.peers[peer], 100*time.Millisecond)
+	if err != nil {
+		return false // peer is down or unreachable
+	}
+	c := rpc.NewClient(conn)
+	defer c.Close()
+
+	done := c.Go("KVServer."+method, args, reply, make(chan *rpc.Call, 1)).Done
+	select {
+	case call := <-done:
+		return call.Error == nil
+	case <-time.After(300 * time.Millisecond):
+		return false // peer too slow, give up
+	}
+}
+
+func (kv *KVServer) stepDown(term int) {
+	kv.currentTerm = term
+	kv.votedFor = -1
+	kv.role = Follower
+	kv.persist()
+}
+
+func (kv *KVServer) RequestVote(a *RequestVoteArgs, rep *RequestVoteReply) error {
+	if kv.isDead() {
+		return rpc.ErrShutdown
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	if a.Term > kv.currentTerm {
+		kv.stepDown(a.Term)
+	}
+
+	rep.Term = kv.currentTerm
+	rep.VoteGranted = false
+
+	if a.Term < kv.currentTerm {
+		return nil
+	}
+
+	lastIdx := len(kv.log) - 1
+	lastTerm := kv.log[lastIdx].Term
+	upToDate := a.LastLogTerm > lastTerm || (a.LastLogTerm == lastTerm && a.LastLogIndex >= lastIdx)
+
+	if (kv.votedFor == -1 || kv.votedFor == a.CandidateId) && upToDate {
+		kv.votedFor = a.CandidateId
+		kv.persist()
+		kv.lastHeard = time.Now()
+		rep.VoteGranted = true
+	}
+
+	return nil
+}
+
+func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply) error {
+	if kv.isDead() {
+		return rpc.ErrShutdown
+	}
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	rep.Success = false
+
+	if a.Term > kv.currentTerm {
+		kv.stepDown(a.Term)
+	}
+
+	rep.Term = kv.currentTerm
+
+	if a.Term < kv.currentTerm {
+		return nil
+	}
+
+	kv.role = Follower
+	kv.lastHeard = time.Now()
+
+	if a.PrevLogIndex >= len(kv.log) || kv.log[a.PrevLogIndex].Term != a.PrevLogTerm {
+		return nil
+	}
+
+	changed := false
+	for i, e := range a.Entries { // modifying entries in the log
+		idx := a.PrevLogIndex + 1 + i
+		if idx < len(kv.log) {
+			if kv.log[idx].Term == e.Term {
+				continue // entry with same term exists
+			}
+			kv.log = kv.log[:idx] // remove entries with a different term
+		}
+		kv.log = append(kv.log, a.Entries[i:]...) // append any additional entries
+		changed = true
+		break
+	}
+	if changed {
+		kv.persist()
+	}
+
+	if a.LeaderCommit > kv.commitIndex {
+		last := a.PrevLogIndex + len(a.Entries)
+		kv.commitIndex = min(a.LeaderCommit, last)
+	}
+	rep.Success = true
+	return nil
+}
+
+func (kv *KVServer) sendAppend(peer, term int) {
+	kv.mu.Lock()
+
+	if kv.role != Leader || kv.currentTerm != term {
+		kv.mu.Unlock()
+		return
+	}
+
+	next := kv.nextLogIndex[peer]
+	args := AppendEntriesArgs{
+		Term:         term,
+		LeaderId:     kv.me,
+		PrevLogIndex: next - 1,
+		PrevLogTerm:  kv.log[next-1].Term,
+		Entries:      append([]LogEntry(nil), kv.log[next:]...),
+		LeaderCommit: kv.commitIndex,
+	}
+
+	kv.mu.Unlock()
+
+	var reply AppendEntriesReply
+	if !kv.call(peer, "AppendEntries", &args, &reply) {
+		return
+	}
+
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if kv.role != Leader || kv.currentTerm != term {
+		return
+	}
+	if reply.Term > kv.currentTerm {
+		kv.stepDown(reply.Term)
+		return
+	}
+	if reply.Success {
+		m := args.PrevLogIndex + len(args.Entries)
+		if m > kv.matchLogIndex[peer] {
+			kv.matchLogIndex[peer] = m
+			kv.nextLogIndex[peer] = m + 1
+		}
+
+		for n := len(kv.log) - 1; n > kv.commitIndex; n-- {
+			if kv.log[n].Term != kv.currentTerm {
+				break
+			}
+
+			count := 1
+
+			for i := range kv.peers {
+				if i != kv.me && kv.matchLogIndex[i] >= n {
+					count++
+				}
+			}
+
+			if count > len(kv.peers)/2 {
+				kv.commitIndex = n
+				break
+			}
+		}
+
+	} else if kv.nextLogIndex[peer] > 1 && kv.nextLogIndex[peer] == next { // follower did not match, and checks back up index > 0
+		kv.nextLogIndex[peer] = next - 1 // back up 1 and check next heartbeat
+	}
+}
+
+func (kv *KVServer) heartbeatLoop(term int) {
+	for !kv.isDead() {
+		kv.mu.Lock()
+		if kv.role != Leader || kv.currentTerm != term {
+			kv.mu.Unlock()
+			return
+		}
+		for i := range kv.peers {
+			if i != kv.me {
+				go kv.sendAppend(i, term)
+			}
+		}
+		kv.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (kv *KVServer) startElection() {
+	kv.role = Candidate
+	kv.currentTerm++
+	kv.votedFor = kv.me
+	kv.lastHeard = time.Now()
+	kv.persist()
+
+	term := kv.currentTerm
+	args := RequestVoteArgs{
+		Term:         term,
+		CandidateId:  kv.me,
+		LastLogIndex: len(kv.log) - 1,
+		LastLogTerm:  kv.log[len(kv.log)-1].Term,
+	}
+	votes := 1
+
+	for i := range kv.peers {
+		if i == kv.me {
+			continue
+		}
+		go func(i int) {
+			var reply RequestVoteReply
+			if !kv.call(i, "RequestVote", &args, &reply) {
+				return // peer unreachable, no vote
+			}
+			kv.mu.Lock()
+			defer kv.mu.Unlock()
+
+			if kv.currentTerm != term || kv.role != Candidate {
+				return
+			}
+
+			if reply.Term > kv.currentTerm {
+				kv.stepDown(reply.Term)
+				return
+			}
+
+			if reply.VoteGranted {
+				votes++
+				if votes > len(kv.peers)/2 {
+					kv.role = Leader
+					kv.nextLogIndex = make([]int, len(kv.peers))
+					kv.matchLogIndex = make([]int, len(kv.peers))
+					for j := range kv.nextLogIndex {
+						kv.nextLogIndex[j] = len(kv.log)
+					}
+					go kv.heartbeatLoop(kv.currentTerm)
+				}
+			}
+		}(i)
+	}
+}
+
+func (kv *KVServer) electionTicker() {
+	for !kv.isDead() {
+		timeout := time.Duration(150+rand.Intn(150)) * time.Millisecond
+		time.Sleep(timeout)
+		kv.mu.Lock()
+
+		if kv.role != Leader && time.Since(kv.lastHeard) >= timeout {
+			kv.startElection()
+		}
+
+		kv.mu.Unlock()
+	}
+}
+
+func (kv *KVServer) applyOp(op ClientArgs) applyResult {
+	if last, ok := kv.dedup[op.ClerkId]; ok && op.Seq <= last.Seq {
+		return applyResult{op.ClerkId, op.Seq, last.Value, last.Err}
+	}
+	var val string
+	err := OK
+	switch op.Op {
+	case OpGet:
+		v, ok := kv.data[op.Key]
+		val = v
+		if !ok {
+			err = ErrNoKey
+		}
+	case OpPut:
+		kv.data[op.Key] = op.Value
+	case OpAppend:
+		val = kv.data[op.Key] // prior value
+		kv.data[op.Key] = val + op.Value
+	}
+	kv.dedup[op.ClerkId] = dedupEntry{Seq: op.Seq, Value: val, Err: err}
+	return applyResult{op.ClerkId, op.Seq, val, err}
+}
+
+func (kv *KVServer) applier() {
+	for !kv.isDead() {
+		kv.mu.Lock()
+		if kv.lastApplied < kv.commitIndex {
+			kv.lastApplied++
+			idx := kv.lastApplied
+			res := kv.applyOp(kv.log[idx].Op)
+			if ch, ok := kv.waiters[idx]; ok {
+				ch <- res
+				delete(kv.waiters, idx)
+			}
+			kv.mu.Unlock()
+		} else {
+			kv.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 }
 
 /*
@@ -101,7 +442,7 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	// _, _, _ = peers, me, dataDir
+	_, _, _ = peers, me, dataDir
 	// panic("not implemented yet")
 
 	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
@@ -116,7 +457,22 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 	kv.lastHeard = time.Now()
 	kv.waiters = map[int]chan applyResult{}
 
-	// I think more needs to be done here like some goroutines not sure yet though
+	os.MkdirAll(dataDir, 0755) // owner can read, write, execute; group can read, execute; everyone else can read, execute
+
+	if f, err := os.Open(dataDir + "/state"); err == nil {
+		d := gob.NewDecoder(f)
+		var term, voted int
+		var lg []LogEntry
+
+		if d.Decode(&term) == nil && d.Decode(&voted) == nil && d.Decode(&lg) == nil && len(lg) > 0 {
+			kv.currentTerm, kv.votedFor, kv.log = term, voted, lg
+		}
+
+		f.Close()
+	}
+
+	go kv.electionTicker()
+	go kv.applier()
 
 	return kv
 }
@@ -129,7 +485,50 @@ are required: a retried request with the same key returns the same
 reply as the first time.
 */
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
-	panic("not implemented yet")
+	// panic("not implemented yet")
+	if kv.isDead() {
+		reply.Err = ErrShutdown
+		return nil
+	}
+
+	kv.mu.Lock()
+
+	if kv.role != Leader {
+		kv.mu.Unlock()
+		reply.Err = ErrWrongLeader
+		return nil
+	}
+
+	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq == last.Seq {
+		reply.Value, reply.Err = last.Value, last.Err
+		kv.mu.Unlock()
+		return nil
+	}
+
+	kv.log = append(kv.log, LogEntry{Term: kv.currentTerm, Op: args})
+	kv.persist()
+	idx := len(kv.log) - 1
+	ch := make(chan applyResult, 1)
+	kv.waiters[idx] = ch
+	kv.mu.Unlock()
+
+	select {
+	case res := <-ch:
+		if res.ClerkId == args.ClerkId && res.Seq == args.Seq {
+			reply.Value, reply.Err = res.Value, res.Err
+			return nil
+		}
+		reply.Err = ErrWrongLeader
+	case <-time.After(2 * time.Second):
+		reply.Err = ErrTimeout
+	}
+
+	kv.mu.Lock()
+	if kv.waiters[idx] == ch {
+		delete(kv.waiters, idx)
+	}
+	kv.mu.Unlock()
+	return nil
 }
 
 /*
