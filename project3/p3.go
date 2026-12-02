@@ -14,9 +14,11 @@ is your design.
 package main
 
 import (
+	crand "crypto/rand"
 	"encoding/gob"
 	"flag"
 	"fmt"
+	"math/big"
 	"math/rand"
 	"net"
 	"net/rpc"
@@ -570,7 +572,14 @@ alone is not enough; see the P2 Piazza thread.
 */
 func MakeClerk(servers []string) *Clerk {
 	ck := &Clerk{servers: servers}
-	ck.id = ClerkId(rand.Int63())
+	max := new(big.Int).Lsh(big.NewInt(1), 64)
+
+	n, err := crand.Int(crand.Reader, max)
+	if err != nil {
+		panic(err)
+	}
+
+	ck.id = ClerkId(n.Uint64())
 	ck.mu = sync.Mutex{}
 	ck.leader = 0
 	return ck
@@ -632,7 +641,42 @@ func (ck *Clerk) Get(key string) string {
 
 /* Put overwrites the value for key. */
 func (ck *Clerk) Put(key, value string) {
-	panic("not implemented yet")
+	args := ClientArgs{Op: OpPut, Key: key, Value: value, ClerkId: ck.id, Seq: ck.nextSeq()}
+	reply := ClientReply{}
+
+	for true {
+		ck.mu.Lock()
+		target := ck.leader
+		ck.mu.Unlock()
+
+		reply = ClientReply{}
+
+		conn, err := net.DialTimeout("tcp", ck.servers[target], time.Millisecond*100)
+		if err == nil {
+			client := rpc.NewClient(conn)
+			// defer client.Close()
+
+			call := client.Go("KVServer.ClientRequest", args, &reply, make(chan *rpc.Call, 1))
+
+			select {
+			case <-call.Done:
+				if call.Error == nil && (reply.Err == OK || reply.Err == ErrNoKey) {
+					ck.mu.Lock()
+					ck.leader = target
+					ck.mu.Unlock()
+					client.Close()
+					return
+				}
+			case <-time.After(2500 * time.Millisecond):
+
+			}
+			client.Close()
+
+		}
+		ck.mu.Lock()
+		ck.leader = (target + 1) % len(ck.servers)
+		ck.mu.Unlock()
+	}
 }
 
 /*
@@ -642,7 +686,43 @@ retried Append must return the same prior value the first attempt
 returned.
 */
 func (ck *Clerk) Append(key, value string) string {
-	panic("not implemented yet")
+	args := ClientArgs{Op: OpAppend, Key: key, Value: value, ClerkId: ck.id, Seq: ck.nextSeq()}
+	reply := ClientReply{}
+
+	for true {
+		ck.mu.Lock()
+		target := ck.leader
+		ck.mu.Unlock()
+
+		reply = ClientReply{}
+
+		conn, err := net.DialTimeout("tcp", ck.servers[target], time.Millisecond*100)
+		if err == nil {
+			client := rpc.NewClient(conn)
+			// defer client.Close()
+
+			call := client.Go("KVServer.ClientRequest", args, &reply, make(chan *rpc.Call, 1))
+
+			select {
+			case <-call.Done:
+				if call.Error == nil && (reply.Err == OK || reply.Err == ErrNoKey) {
+					ck.mu.Lock()
+					ck.leader = target
+					ck.mu.Unlock()
+					client.Close()
+					return reply.Value
+				}
+			case <-time.After(2500 * time.Millisecond):
+
+			}
+			client.Close()
+
+		}
+		ck.mu.Lock()
+		ck.leader = (target + 1) % len(ck.servers)
+		ck.mu.Unlock()
+	}
+	return reply.Value
 }
 
 func main() {
