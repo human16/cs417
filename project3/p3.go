@@ -142,16 +142,18 @@ type KVServer struct {
 
 	waiters map[int]chan applyResult // Lets ClientRequest wait for its log index to be applied
 
-	snapIndex int    // log index covered by the snapshot; log[0] stands in for it
-	snapData  []byte // encoded latest snapshot, sent to lagging followers
+	snapshotIndex int    // log index covered by the snapshot; log[0] stands in for it
+	snapshotData  []byte // encoded latest snapshot, sent to lagging followers
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
 }
 
-func (kv *KVServer) lastIndex() int       { return kv.snapIndex + len(kv.log) - 1 }
-func (kv *KVServer) termAt(i int) int     { return kv.log[i-kv.snapIndex].Term }
-func (kv *KVServer) entry(i int) LogEntry { return kv.log[i-kv.snapIndex] }
+func (kv *KVServer) lastIndex() int { return kv.snapshotIndex + len(kv.log) - 1 }
+
+func (kv *KVServer) termAt(i int) int { return kv.log[i-kv.snapshotIndex].Term }
+
+func (kv *KVServer) entry(i int) LogEntry { return kv.log[i-kv.snapshotIndex] }
 
 func (kv *KVServer) writeAtomic(name string, b []byte) {
 	if kv.isDead() {
@@ -180,8 +182,23 @@ func (kv *KVServer) writeAtomic(name string, b []byte) {
 	}
 }
 
+// save variables to the disk
+func (kv *KVServer) persist() {
+	if kv.isDead() {
+		return
+	}
+
+	var buf bytes.Buffer
+	e := gob.NewEncoder(&buf)
+	e.Encode(kv.currentTerm)
+	e.Encode(kv.votedFor)
+	e.Encode(kv.snapshotIndex)
+	e.Encode(kv.log)
+	kv.writeAtomic("state", buf.Bytes())
+}
+
 func (kv *KVServer) compact(upto int) {
-	if upto <= kv.snapIndex || upto > kv.lastApplied {
+	if upto <= kv.snapshotIndex || upto > kv.lastApplied {
 		return
 	}
 
@@ -193,28 +210,13 @@ func (kv *KVServer) compact(upto int) {
 	}
 
 	kv.writeAtomic("snapshot", buf.Bytes()) // snapshot first, then the trimmed log
-	kv.snapData = buf.Bytes()
+	kv.snapshotData = buf.Bytes()
 
 	newLog := []LogEntry{{Term: snap.Term}}
-	newLog = append(newLog, kv.log[upto-kv.snapIndex+1:]...)
+	newLog = append(newLog, kv.log[upto-kv.snapshotIndex+1:]...)
 	kv.log = newLog
-	kv.snapIndex = upto
+	kv.snapshotIndex = upto
 	kv.persist()
-}
-
-// save three variables to the disk
-func (kv *KVServer) persist() {
-	if kv.isDead() {
-		return
-	}
-
-	var buf bytes.Buffer
-	e := gob.NewEncoder(&buf)
-	e.Encode(kv.currentTerm)
-	e.Encode(kv.votedFor)
-	e.Encode(kv.snapIndex)
-	e.Encode(kv.log)
-	kv.writeAtomic("state", buf.Bytes())
 }
 
 func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshotReply) error {
@@ -238,7 +240,7 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 	kv.role = Follower
 	kv.lastHeard = time.Now()
 
-	if a.LastIndex <= kv.snapIndex || a.LastIndex <= kv.commitIndex {
+	if a.LastIndex <= kv.snapshotIndex || a.LastIndex <= kv.commitIndex {
 		return nil
 	}
 
@@ -259,13 +261,13 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 	newLog := []LogEntry{{Term: a.LastTerm}}
 
 	if a.LastIndex <= kv.lastIndex() && kv.termAt(a.LastIndex) == a.LastTerm {
-		newLog = append(newLog, kv.log[a.LastIndex-kv.snapIndex+1:]...)
+		newLog = append(newLog, kv.log[a.LastIndex-kv.snapshotIndex+1:]...)
 	}
 
 	kv.writeAtomic("snapshot", a.Data)
 	kv.log = newLog
-	kv.snapIndex = a.LastIndex
-	kv.snapData = a.Data
+	kv.snapshotIndex = a.LastIndex
+	kv.snapshotData = a.Data
 	kv.data, kv.dedup = s.Data, s.Dedup
 	kv.commitIndex = a.LastIndex
 	kv.lastApplied = a.LastIndex
@@ -276,7 +278,7 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool {
 	conn, err := net.DialTimeout("tcp", kv.peers[peer], 100*time.Millisecond)
 	if err != nil {
-		return false // peer is down or unreachable
+		return false
 	}
 
 	c := rpc.NewClient(conn)
@@ -288,7 +290,7 @@ func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool 
 	case call := <-done:
 		return call.Error == nil
 	case <-time.After(300 * time.Millisecond):
-		return false // peer too slow, give up
+		return false
 	}
 }
 
@@ -319,7 +321,7 @@ func (kv *KVServer) RequestVote(a *RequestVoteArgs, rep *RequestVoteReply) error
 	}
 
 	lastIdx := kv.lastIndex()
-	lastTerm := kv.log[len(kv.log)-1].Term
+	lastTerm := kv.log[len(kv.log)-1].Term // based on compacted log length instead of lastIndex adjusted by snapshot offset
 	upToDate := a.LastLogTerm > lastTerm || (a.LastLogTerm == lastTerm && a.LastLogIndex >= lastIdx)
 
 	if (kv.votedFor == -1 || kv.votedFor == a.CandidateId) && upToDate {
@@ -358,8 +360,8 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 	prev := a.PrevLogIndex
 	entries := a.Entries
 
-	if prev < kv.snapIndex {
-		skip := kv.snapIndex - prev
+	if prev < kv.snapshotIndex {
+		skip := kv.snapshotIndex - prev
 
 		if skip >= len(entries) {
 			entries = nil
@@ -367,7 +369,7 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 			entries = entries[skip:]
 		}
 
-		prev = kv.snapIndex
+		prev = kv.snapshotIndex
 	}
 
 	if prev > kv.lastIndex() {
@@ -387,7 +389,7 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 				continue
 			}
 
-			kv.log = kv.log[:idx-kv.snapIndex]
+			kv.log = kv.log[:idx-kv.snapshotIndex]
 		}
 		kv.log = append(kv.log, entries[i:]...)
 		changed = true
@@ -416,13 +418,13 @@ func (kv *KVServer) sendAppend(peer, term int) {
 
 	next := kv.nextLogIndex[peer]
 
-	if next <= kv.snapIndex { // entries the follower needs were compacted away
-		sargs := InstallSnapshotArgs{
+	if next <= kv.snapshotIndex {
+		sargs := InstallSnapshotArgs{ // if a peer is behind and entries are compacted, use InstallSnapshot
 			Term:      term,
 			LeaderId:  kv.me,
-			LastIndex: kv.snapIndex,
+			LastIndex: kv.snapshotIndex,
 			LastTerm:  kv.log[0].Term,
-			Data:      kv.snapData,
+			Data:      kv.snapshotData,
 		}
 
 		kv.mu.Unlock()
@@ -459,7 +461,7 @@ func (kv *KVServer) sendAppend(peer, term int) {
 		LeaderId:     kv.me,
 		PrevLogIndex: next - 1,
 		PrevLogTerm:  kv.termAt(next - 1),
-		Entries:      append([]LogEntry(nil), kv.log[next-kv.snapIndex:]...),
+		Entries:      append([]LogEntry(nil), kv.log[next-kv.snapshotIndex:]...),
 		LeaderCommit: kv.commitIndex,
 	}
 
@@ -635,7 +637,7 @@ func (kv *KVServer) applier() {
 				ch <- res
 				delete(kv.waiters, idx)
 			}
-			if kv.lastApplied-kv.snapIndex >= compactEvery {
+			if kv.lastApplied-kv.snapshotIndex >= compactEvery {
 				kv.compact(kv.lastApplied)
 			}
 			kv.mu.Unlock()
@@ -669,7 +671,7 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 
 	os.MkdirAll(dataDir, 0755) // owner can read, write, execute; group can read, execute; everyone else can read, execute
 
-	if b, err := os.ReadFile(dataDir + "/snapshot"); err == nil {
+	if b, err := os.ReadFile(dataDir + "/snapshot"); err == nil { // load the snapshot for a server to handle crash recovery
 		var s Snapshot
 		if gob.NewDecoder(bytes.NewReader(b)).Decode(&s) == nil {
 			if s.Data != nil {
@@ -678,14 +680,14 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 			if s.Dedup != nil {
 				kv.dedup = s.Dedup
 			}
-			kv.snapIndex = s.Index
-			kv.snapData = b
+			kv.snapshotIndex = s.Index
+			kv.snapshotData = b
 			kv.log = []LogEntry{{Term: s.Term}}
 			kv.commitIndex, kv.lastApplied = s.Index, s.Index
 		}
 	}
 
-	if f, err := os.Open(dataDir + "/state"); err == nil {
+	if f, err := os.Open(dataDir + "/state"); err == nil { // load the state for a server to handle crash recovery
 		d := gob.NewDecoder(f)
 		var term, voted, sidx int
 		var lg []LogEntry
@@ -693,11 +695,11 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 			d.Decode(&lg) == nil && len(lg) > 0 {
 			kv.currentTerm, kv.votedFor = term, voted
 			switch {
-			case sidx == kv.snapIndex:
+			case sidx == kv.snapshotIndex:
 				kv.log = lg
-			case sidx < kv.snapIndex:
+			case sidx < kv.snapshotIndex:
 				// crashed between the snapshot write and the state write
-				cut := kv.snapIndex - sidx
+				cut := kv.snapshotIndex - sidx
 				if cut < len(lg) && lg[cut].Term == kv.log[0].Term {
 					kv.log = append(kv.log, lg[cut+1:]...)
 				}
