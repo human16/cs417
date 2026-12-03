@@ -157,18 +157,24 @@ func (kv *KVServer) writeAtomic(name string, b []byte) {
 	if kv.isDead() {
 		return
 	}
+
 	tmp := kv.dataDir + "/" + name + ".tmp"
 	f, err := os.Create(tmp)
+
 	if err == nil {
 		_, err = f.Write(b)
+
 		if err == nil {
 			err = f.Sync()
 		}
+
 		f.Close()
 	}
+
 	if err == nil {
 		err = os.Rename(tmp, kv.dataDir+"/"+name)
 	}
+
 	if err != nil && !kv.isDead() {
 		panic(err)
 	}
@@ -178,11 +184,14 @@ func (kv *KVServer) compact(upto int) {
 	if upto <= kv.snapIndex || upto > kv.lastApplied {
 		return
 	}
+
 	snap := Snapshot{Index: upto, Term: kv.termAt(upto), Data: kv.data, Dedup: kv.dedup}
 	var buf bytes.Buffer
+
 	if err := gob.NewEncoder(&buf).Encode(snap); err != nil {
 		panic(err)
 	}
+
 	kv.writeAtomic("snapshot", buf.Bytes()) // snapshot first, then the trimmed log
 	kv.snapData = buf.Bytes()
 
@@ -198,6 +207,7 @@ func (kv *KVServer) persist() {
 	if kv.isDead() {
 		return
 	}
+
 	var buf bytes.Buffer
 	e := gob.NewEncoder(&buf)
 	e.Encode(kv.currentTerm)
@@ -211,6 +221,7 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 	if kv.isDead() {
 		return rpc.ErrShutdown
 	}
+
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
@@ -267,10 +278,12 @@ func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool 
 	if err != nil {
 		return false // peer is down or unreachable
 	}
+
 	c := rpc.NewClient(conn)
 	defer c.Close()
 
 	done := c.Go("KVServer."+method, args, reply, make(chan *rpc.Call, 1)).Done
+
 	select {
 	case call := <-done:
 		return call.Error == nil
@@ -323,6 +336,7 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 	if kv.isDead() {
 		return rpc.ErrShutdown
 	}
+
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
@@ -410,24 +424,30 @@ func (kv *KVServer) sendAppend(peer, term int) {
 			LastTerm:  kv.log[0].Term,
 			Data:      kv.snapData,
 		}
+
 		kv.mu.Unlock()
 
 		var srep InstallSnapshotReply
+
 		if !kv.call(peer, "InstallSnapshot", &sargs, &srep) {
 			return
 		}
+
 		kv.mu.Lock()
 		defer kv.mu.Unlock()
 		if kv.role != Leader || kv.currentTerm != term {
 			return
 		}
+
 		if srep.Term > kv.currentTerm {
 			kv.stepDown(srep.Term)
 			return
 		}
+
 		if sargs.LastIndex > kv.matchLogIndex[peer] {
 			kv.matchLogIndex[peer] = sargs.LastIndex
 		}
+
 		if kv.nextLogIndex[peer] <= sargs.LastIndex {
 			kv.nextLogIndex[peer] = sargs.LastIndex + 1
 		}
@@ -446,21 +466,26 @@ func (kv *KVServer) sendAppend(peer, term int) {
 	kv.mu.Unlock()
 
 	var reply AppendEntriesReply
+
 	if !kv.call(peer, "AppendEntries", &args, &reply) {
 		return
 	}
 
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
+
 	if kv.role != Leader || kv.currentTerm != term {
 		return
 	}
+
 	if reply.Term > kv.currentTerm {
 		kv.stepDown(reply.Term)
 		return
 	}
+
 	if reply.Success {
 		m := args.PrevLogIndex + len(args.Entries)
+
 		if m > kv.matchLogIndex[peer] {
 			kv.matchLogIndex[peer] = m
 			kv.nextLogIndex[peer] = m + 1
@@ -497,11 +522,13 @@ func (kv *KVServer) heartbeatLoop(term int) {
 			kv.mu.Unlock()
 			return
 		}
+
 		for i := range kv.peers {
 			if i != kv.me {
 				go kv.sendAppend(i, term)
 			}
 		}
+
 		kv.mu.Unlock()
 		time.Sleep(50 * time.Millisecond)
 	}
