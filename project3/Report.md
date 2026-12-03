@@ -47,7 +47,8 @@ Restart a dead replica with the same on-disk state
 Restart a dead replica with an empty disk
 Run a long workload with log compaction
 
-I used Claude AI to assist me with the syntax of implementing certain Raft invariants and protocols in Go. Prompts I used are as follows:
+I used Claude AI to assist me with the syntax of implementing certain Raft invariants and protocols in Go and the splitCSV method. Prompts I used are as follows:
+- How to split strings and trim whitespace in Go?
 - How do I implement terms, logs, commit indexes, and last applied or last heard times in KVServer structs for Go?
 - How exactly does waiters work for a client request?
 - How to implement persistence and saving onto the disk in Go?
