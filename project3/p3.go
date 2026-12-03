@@ -106,6 +106,9 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+	XTerm   int // -1 if follower's log is too short
+	XIndex  int
+	XLen    int
 }
 
 type applyResult struct {
@@ -154,6 +157,19 @@ func (kv *KVServer) lastIndex() int { return kv.snapshotIndex + len(kv.log) - 1 
 func (kv *KVServer) termAt(i int) int { return kv.log[i-kv.snapshotIndex].Term }
 
 func (kv *KVServer) entry(i int) LogEntry { return kv.log[i-kv.snapshotIndex] }
+
+// wakes and removes pending ClientRequest waiters
+func (kv *KVServer) failWaiters(upTo int) {
+	for idx, ch := range kv.waiters {
+		if upTo == -1 || idx <= upTo {
+			select {
+			case ch <- applyResult{}:
+			default:
+			}
+			delete(kv.waiters, idx)
+		}
+	}
+}
 
 func (kv *KVServer) writeAtomic(name string, b []byte) {
 	if kv.isDead() {
@@ -271,11 +287,12 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 	kv.data, kv.dedup = s.Data, s.Dedup
 	kv.commitIndex = a.LastIndex
 	kv.lastApplied = a.LastIndex
+	kv.failWaiters(a.LastIndex)
 	kv.persist()
 	return nil
 }
 
-func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool {
+func (kv *KVServer) call(peer int, method string, args, reply interface{}, timeout time.Duration) bool {
 	conn, err := net.DialTimeout("tcp", kv.peers[peer], 100*time.Millisecond)
 	if err != nil {
 		return false
@@ -286,10 +303,13 @@ func (kv *KVServer) call(peer int, method string, args, reply interface{}) bool 
 
 	done := c.Go("KVServer."+method, args, reply, make(chan *rpc.Call, 1)).Done
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case call := <-done:
 		return call.Error == nil
-	case <-time.After(300 * time.Millisecond):
+	case <-timer.C:
 		return false
 	}
 }
@@ -298,6 +318,7 @@ func (kv *KVServer) stepDown(term int) {
 	kv.currentTerm = term
 	kv.votedFor = -1
 	kv.role = Follower
+	kv.failWaiters(-1)
 	kv.persist()
 }
 
@@ -373,10 +394,19 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 	}
 
 	if prev > kv.lastIndex() {
+		rep.XTerm = -1
+		rep.XLen = kv.lastIndex() + 1
 		return nil
 	}
 
 	if prev == a.PrevLogIndex && kv.termAt(prev) != a.PrevLogTerm {
+		rep.XTerm = kv.termAt(prev)
+		idx := prev
+		for idx > kv.snapshotIndex && kv.termAt(idx-1) == rep.XTerm {
+			idx--
+		}
+		rep.XIndex = idx
+		rep.XLen = kv.lastIndex() + 1
 		return nil
 	}
 
@@ -401,7 +431,10 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 	}
 
 	if a.LeaderCommit > kv.commitIndex {
-		kv.commitIndex = min(a.LeaderCommit, prev+len(entries))
+		newCommit := min(a.LeaderCommit, prev+len(entries))
+		if newCommit > kv.commitIndex {
+			kv.commitIndex = newCommit
+		}
 	}
 
 	rep.Success = true
@@ -431,7 +464,7 @@ func (kv *KVServer) sendAppend(peer, term int) {
 
 		var srep InstallSnapshotReply
 
-		if !kv.call(peer, "InstallSnapshot", &sargs, &srep) {
+		if !kv.call(peer, "InstallSnapshot", &sargs, &srep, 2500*time.Millisecond) {
 			return
 		}
 
@@ -469,7 +502,7 @@ func (kv *KVServer) sendAppend(peer, term int) {
 
 	var reply AppendEntriesReply
 
-	if !kv.call(peer, "AppendEntries", &args, &reply) {
+	if !kv.call(peer, "AppendEntries", &args, &reply, 300*time.Millisecond) {
 		return
 	}
 
@@ -512,8 +545,27 @@ func (kv *KVServer) sendAppend(peer, term int) {
 			}
 		}
 
-	} else if kv.nextLogIndex[peer] > 1 && kv.nextLogIndex[peer] == next { // follower did not match, and checks back up index > 0
-		kv.nextLogIndex[peer] = next - 1 // back up 1 and check next heartbeat
+	} else if kv.nextLogIndex[peer] == next {
+		if reply.XTerm == -1 {
+			kv.nextLogIndex[peer] = reply.XLen
+		} else {
+			found := -1
+			start := min(next-1, kv.lastIndex())
+			for k := start; k > kv.snapshotIndex; k-- {
+				if kv.termAt(k) == reply.XTerm {
+					found = k
+					break
+				}
+			}
+			if found != -1 {
+				kv.nextLogIndex[peer] = found + 1
+			} else {
+				kv.nextLogIndex[peer] = reply.XIndex
+			}
+		}
+		if kv.nextLogIndex[peer] < 1 {
+			kv.nextLogIndex[peer] = 1
+		}
 	}
 }
 
@@ -536,12 +588,28 @@ func (kv *KVServer) heartbeatLoop(term int) {
 	}
 }
 
+func (kv *KVServer) becomeLeader() {
+	kv.role = Leader
+	kv.nextLogIndex = make([]int, len(kv.peers))
+	kv.matchLogIndex = make([]int, len(kv.peers))
+	for j := range kv.nextLogIndex {
+		kv.nextLogIndex[j] = kv.lastIndex() + 1
+	}
+	go kv.heartbeatLoop(kv.currentTerm)
+}
+
 func (kv *KVServer) startElection() {
 	kv.role = Candidate
 	kv.currentTerm++
 	kv.votedFor = kv.me
 	kv.lastHeard = time.Now()
 	kv.persist()
+
+	votes := 1
+	if votes > len(kv.peers)/2 {
+		kv.becomeLeader()
+		return
+	}
 
 	term := kv.currentTerm
 	args := RequestVoteArgs{
@@ -550,7 +618,6 @@ func (kv *KVServer) startElection() {
 		LastLogIndex: kv.lastIndex(),
 		LastLogTerm:  kv.log[len(kv.log)-1].Term,
 	}
-	votes := 1
 
 	for i := range kv.peers {
 		if i == kv.me {
@@ -558,7 +625,7 @@ func (kv *KVServer) startElection() {
 		}
 		go func(i int) {
 			var reply RequestVoteReply
-			if !kv.call(i, "RequestVote", &args, &reply) {
+			if !kv.call(i, "RequestVote", &args, &reply, 300*time.Millisecond) {
 				return // peer unreachable, no vote
 			}
 			kv.mu.Lock()
@@ -576,13 +643,7 @@ func (kv *KVServer) startElection() {
 			if reply.VoteGranted {
 				votes++
 				if votes > len(kv.peers)/2 {
-					kv.role = Leader
-					kv.nextLogIndex = make([]int, len(kv.peers))
-					kv.matchLogIndex = make([]int, len(kv.peers))
-					for j := range kv.nextLogIndex {
-						kv.nextLogIndex[j] = kv.lastIndex() + 1
-					}
-					go kv.heartbeatLoop(kv.currentTerm)
+					kv.becomeLeader()
 				}
 			}
 		}(i)
@@ -736,7 +797,7 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		return nil
 	}
 
-	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq == last.Seq {
+	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq <= last.Seq {
 		reply.Value, reply.Err = last.Value, last.Err
 		kv.mu.Unlock()
 		return nil
@@ -745,18 +806,28 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 	kv.log = append(kv.log, LogEntry{Term: kv.currentTerm, Op: args})
 	kv.persist()
 	idx := kv.lastIndex()
+	if len(kv.peers) == 1 {
+		kv.commitIndex = idx
+	}
 	ch := make(chan applyResult, 1)
 	kv.waiters[idx] = ch
 	kv.mu.Unlock()
 
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
 	select {
 	case res := <-ch:
+		if kv.isDead() {
+			reply.Err = ErrShutdown
+			return nil
+		}
 		if res.ClerkId == args.ClerkId && res.Seq == args.Seq {
 			reply.Value, reply.Err = res.Value, res.Err
 			return nil
 		}
 		reply.Err = ErrWrongLeader
-	case <-time.After(2 * time.Second):
+	case <-timer.C:
 		reply.Err = ErrTimeout
 	}
 
@@ -775,6 +846,9 @@ Kill.
 */
 func (kv *KVServer) Kill() {
 	atomic.StoreInt32(&kv.dead, 1)
+	kv.mu.Lock()
+	kv.failWaiters(-1)
+	kv.mu.Unlock()
 }
 
 func (kv *KVServer) isDead() bool {
@@ -1006,8 +1080,6 @@ func die(msg string) {
 
 /* net.Listen on tcp addr, loop over rpc.Accept. */
 func serveForever(addr string) {
-	// panic("not implemented yet")
-
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		die("listen failed: " + err.Error())
@@ -1018,8 +1090,6 @@ func serveForever(addr string) {
 
 /* Split a comma separated string, trim whitespace. */
 func splitCSV(s string) []string {
-	// panic("not implemented yet")
-
 	parts := strings.Split(s, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
