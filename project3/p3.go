@@ -16,9 +16,11 @@ package main
 import (
 	"bytes"
 	crand "crypto/rand"
+	"encoding/binary"
 	"encoding/gob"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"math/rand"
 	"net"
@@ -61,6 +63,12 @@ type LogEntry struct {
 	Op   ClientArgs
 }
 
+type walRecord struct {
+	Gen   uint64
+	Index int
+	Entry LogEntry
+}
+
 type RequestVoteArgs struct {
 	Term         int
 	CandidateId  int
@@ -73,7 +81,7 @@ type RequestVoteReply struct {
 	VoteGranted bool
 }
 
-const compactEvery = 50 // compact when this many applied entries sit above the snapshot
+const compactEvery = 200 // compact when this many applied entries sit above the snapshot
 
 type Snapshot struct {
 	Index int
@@ -132,6 +140,8 @@ type KVServer struct {
 	currentTerm int
 	votedFor    int        // candidate voted for this term, -1 = none
 	log         []LogEntry // log[0] is a dummy entry, real entries start at 1
+	walGen      uint64     // incremented on each full state rewrite so stale WAL records are ignored
+	walFile     *os.File   // append-only write-ahead log for fast log appends
 
 	// Volatile
 	role        Role      // Follower, Candidate, or Leader
@@ -150,6 +160,16 @@ type KVServer struct {
 
 	/* Add your state here: the map, the dedup table, your log or
 	   any other ordering structure, timers, goroutines. */
+
+	// Event-driven notifications and lifecycle
+	applyCond *sync.Cond
+	peerCh    []chan struct{}
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+
+	// Persistent RPC connections to peers (independent of kv.mu)
+	peerMu      []sync.Mutex
+	peerClients []*rpc.Client
 }
 
 func (kv *KVServer) lastIndex() int { return kv.snapshotIndex + len(kv.log) - 1 }
@@ -157,6 +177,18 @@ func (kv *KVServer) lastIndex() int { return kv.snapshotIndex + len(kv.log) - 1 
 func (kv *KVServer) termAt(i int) int { return kv.log[i-kv.snapshotIndex].Term }
 
 func (kv *KVServer) entry(i int) LogEntry { return kv.log[i-kv.snapshotIndex] }
+
+func (kv *KVServer) notifyPeers() {
+	for i := range kv.peerCh {
+		if i == kv.me {
+			continue
+		}
+		select {
+		case kv.peerCh[i] <- struct{}{}:
+		default:
+		}
+	}
+}
 
 // wakes and removes pending ClientRequest waiters
 func (kv *KVServer) failWaiters(upTo int) {
@@ -204,13 +236,53 @@ func (kv *KVServer) persist() {
 		return
 	}
 
+	kv.walGen++
 	var buf bytes.Buffer
 	e := gob.NewEncoder(&buf)
 	e.Encode(kv.currentTerm)
 	e.Encode(kv.votedFor)
 	e.Encode(kv.snapshotIndex)
+	e.Encode(kv.walGen)
 	e.Encode(kv.log)
 	kv.writeAtomic("state", buf.Bytes())
+
+	if kv.walFile != nil {
+		kv.walFile.Truncate(0)
+		kv.walFile.Seek(0, io.SeekStart)
+	}
+}
+
+func (kv *KVServer) persistAppend(startIdx int, entries []LogEntry) {
+	if kv.isDead() || len(entries) == 0 {
+		return
+	}
+	if kv.walFile == nil {
+		kv.persist()
+		return
+	}
+
+	var out bytes.Buffer
+	var lenBuf [4]byte
+	for i, e := range entries {
+		var recBuf bytes.Buffer
+		rec := walRecord{Gen: kv.walGen, Index: startIdx + i, Entry: e}
+		if err := gob.NewEncoder(&recBuf).Encode(rec); err != nil {
+			panic(err)
+		}
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(recBuf.Len()))
+		out.Write(lenBuf[:])
+		out.Write(recBuf.Bytes())
+	}
+
+	if _, err := kv.walFile.Write(out.Bytes()); err != nil {
+		if !kv.isDead() {
+			panic(err)
+		}
+		return
+	}
+	if err := kv.walFile.Sync(); err != nil && !kv.isDead() {
+		panic(err)
+	}
 }
 
 func (kv *KVServer) compact(upto int) {
@@ -288,30 +360,67 @@ func (kv *KVServer) InstallSnapshot(a *InstallSnapshotArgs, rep *InstallSnapshot
 	kv.commitIndex = a.LastIndex
 	kv.lastApplied = a.LastIndex
 	kv.failWaiters(a.LastIndex)
+	kv.applyCond.Broadcast()
 	kv.persist()
 	return nil
 }
 
-func (kv *KVServer) call(peer int, method string, args, reply interface{}, timeout time.Duration) bool {
+func (kv *KVServer) getPeerClient(peer int) (*rpc.Client, bool) {
+	kv.peerMu[peer].Lock()
+	defer kv.peerMu[peer].Unlock()
+
+	if kv.isDead() {
+		return nil, false
+	}
+	if kv.peerClients[peer] != nil {
+		return kv.peerClients[peer], true
+	}
+
 	conn, err := net.DialTimeout("tcp", kv.peers[peer], 100*time.Millisecond)
 	if err != nil {
-		return false
+		return nil, false
 	}
-
 	c := rpc.NewClient(conn)
-	defer c.Close()
+	kv.peerClients[peer] = c
+	return c, false
+}
 
-	done := c.Go("KVServer."+method, args, reply, make(chan *rpc.Call, 1)).Done
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	select {
-	case call := <-done:
-		return call.Error == nil
-	case <-timer.C:
-		return false
+func (kv *KVServer) dropPeerClient(peer int, c *rpc.Client) {
+	kv.peerMu[peer].Lock()
+	if kv.peerClients[peer] == c {
+		kv.peerClients[peer] = nil
+		c.Close()
 	}
+	kv.peerMu[peer].Unlock()
+}
+
+func (kv *KVServer) call(peer int, method string, args, reply interface{}, timeout time.Duration) bool {
+	for attempt := 0; attempt < 2; attempt++ {
+		c, fromCache := kv.getPeerClient(peer)
+		if c == nil {
+			return false
+		}
+
+		done := c.Go("KVServer."+method, args, reply, make(chan *rpc.Call, 1)).Done
+
+		timer := time.NewTimer(timeout)
+		select {
+		case call := <-done:
+			timer.Stop()
+			if call.Error == nil {
+				return true
+			}
+			kv.dropPeerClient(peer, c)
+			if !fromCache {
+				return false
+			}
+			// Cached connection was stale (e.g. peer restarted); retry once with a fresh dial.
+		case <-timer.C:
+			kv.dropPeerClient(peer, c)
+			return false
+		}
+	}
+	return false
 }
 
 func (kv *KVServer) stepDown(term int) {
@@ -319,6 +428,7 @@ func (kv *KVServer) stepDown(term int) {
 	kv.votedFor = -1
 	kv.role = Follower
 	kv.failWaiters(-1)
+	kv.applyCond.Broadcast()
 	kv.persist()
 }
 
@@ -410,7 +520,9 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 		return nil
 	}
 
-	changed := false
+	truncated := false
+	appendStart := 0
+	var appended []LogEntry
 
 	for i, e := range entries {
 		idx := prev + 1 + i
@@ -418,22 +530,26 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 			if kv.termAt(idx) == e.Term {
 				continue
 			}
-
 			kv.log = kv.log[:idx-kv.snapshotIndex]
+			truncated = true
 		}
-		kv.log = append(kv.log, entries[i:]...)
-		changed = true
+		appendStart = idx
+		appended = entries[i:]
+		kv.log = append(kv.log, appended...)
 		break
 	}
 
-	if changed {
+	if truncated {
 		kv.persist()
+	} else if len(appended) > 0 {
+		kv.persistAppend(appendStart, appended)
 	}
 
 	if a.LeaderCommit > kv.commitIndex {
 		newCommit := min(a.LeaderCommit, prev+len(entries))
 		if newCommit > kv.commitIndex {
 			kv.commitIndex = newCommit
+			kv.applyCond.Broadcast()
 		}
 	}
 
@@ -441,18 +557,18 @@ func (kv *KVServer) AppendEntries(a *AppendEntriesArgs, rep *AppendEntriesReply)
 	return nil
 }
 
-func (kv *KVServer) sendAppend(peer, term int) {
+func (kv *KVServer) sendAppend(peer, term int) bool {
 	kv.mu.Lock()
 
 	if kv.role != Leader || kv.currentTerm != term {
 		kv.mu.Unlock()
-		return
+		return false
 	}
 
 	next := kv.nextLogIndex[peer]
 
 	if next <= kv.snapshotIndex {
-		sargs := InstallSnapshotArgs{ // if a peer is behind and entries are compacted, use InstallSnapshot
+		sargs := InstallSnapshotArgs{
 			Term:      term,
 			LeaderId:  kv.me,
 			LastIndex: kv.snapshotIndex,
@@ -465,18 +581,18 @@ func (kv *KVServer) sendAppend(peer, term int) {
 		var srep InstallSnapshotReply
 
 		if !kv.call(peer, "InstallSnapshot", &sargs, &srep, 2500*time.Millisecond) {
-			return
+			return false
 		}
 
 		kv.mu.Lock()
 		defer kv.mu.Unlock()
 		if kv.role != Leader || kv.currentTerm != term {
-			return
+			return false
 		}
 
 		if srep.Term > kv.currentTerm {
 			kv.stepDown(srep.Term)
-			return
+			return false
 		}
 
 		if sargs.LastIndex > kv.matchLogIndex[peer] {
@@ -486,7 +602,7 @@ func (kv *KVServer) sendAppend(peer, term int) {
 		if kv.nextLogIndex[peer] <= sargs.LastIndex {
 			kv.nextLogIndex[peer] = sargs.LastIndex + 1
 		}
-		return
+		return kv.nextLogIndex[peer] <= kv.lastIndex()
 	}
 
 	args := AppendEntriesArgs{
@@ -503,19 +619,19 @@ func (kv *KVServer) sendAppend(peer, term int) {
 	var reply AppendEntriesReply
 
 	if !kv.call(peer, "AppendEntries", &args, &reply, 300*time.Millisecond) {
-		return
+		return false
 	}
 
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
 
 	if kv.role != Leader || kv.currentTerm != term {
-		return
+		return false
 	}
 
 	if reply.Term > kv.currentTerm {
 		kv.stepDown(reply.Term)
-		return
+		return false
 	}
 
 	if reply.Success {
@@ -541,11 +657,16 @@ func (kv *KVServer) sendAppend(peer, term int) {
 
 			if count > len(kv.peers)/2 {
 				kv.commitIndex = n
+				kv.applyCond.Broadcast()
+				kv.notifyPeers()
 				break
 			}
 		}
 
-	} else if kv.nextLogIndex[peer] == next {
+		return kv.nextLogIndex[peer] <= kv.lastIndex()
+	}
+
+	if kv.nextLogIndex[peer] == next {
 		if reply.XTerm == -1 {
 			kv.nextLogIndex[peer] = reply.XLen
 		} else {
@@ -566,26 +687,112 @@ func (kv *KVServer) sendAppend(peer, term int) {
 		if kv.nextLogIndex[peer] < 1 {
 			kv.nextLogIndex[peer] = 1
 		}
+		return true
 	}
+	return false
 }
 
-func (kv *KVServer) heartbeatLoop(term int) {
+func (kv *KVServer) replicatePeer(peer, term int) {
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+
 	for !kv.isDead() {
 		kv.mu.Lock()
-		if kv.role != Leader || kv.currentTerm != term {
-			kv.mu.Unlock()
+		stillLeader := kv.role == Leader && kv.currentTerm == term
+		kv.mu.Unlock()
+		if !stillLeader {
 			return
 		}
 
-		for i := range kv.peers {
-			if i != kv.me {
-				go kv.sendAppend(i, term)
-			}
+		if kv.sendAppend(peer, term) {
+			continue
 		}
 
-		kv.mu.Unlock()
-		time.Sleep(50 * time.Millisecond)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(50 * time.Millisecond)
+
+		select {
+		case <-kv.peerCh[peer]:
+		case <-timer.C:
+		case <-kv.stopCh:
+			return
+		}
 	}
+}
+
+func (kv *KVServer) confirmLeader(term int) bool {
+	if len(kv.peers) == 1 {
+		return true
+	}
+
+	kv.mu.Lock()
+	if kv.role != Leader || kv.currentTerm != term {
+		kv.mu.Unlock()
+		return false
+	}
+	args := AppendEntriesArgs{
+		Term:         term,
+		LeaderId:     kv.me,
+		PrevLogIndex: kv.lastIndex(),
+		PrevLogTerm:  kv.log[len(kv.log)-1].Term,
+		Entries:      nil,
+		LeaderCommit: kv.commitIndex,
+	}
+	kv.mu.Unlock()
+
+	resCh := make(chan bool, len(kv.peers)-1)
+	for i := range kv.peers {
+		if i == kv.me {
+			continue
+		}
+		go func(peer int) {
+			var reply AppendEntriesReply
+			if !kv.call(peer, "AppendEntries", &args, &reply, 300*time.Millisecond) {
+				resCh <- false
+				return
+			}
+			if reply.Term > term {
+				kv.mu.Lock()
+				if reply.Term > kv.currentTerm {
+					kv.stepDown(reply.Term)
+				}
+				kv.mu.Unlock()
+				resCh <- false
+				return
+			}
+			resCh <- true
+		}(i)
+	}
+
+	acks := 1
+	needed := len(kv.peers)/2 + 1
+	remaining := len(kv.peers) - 1
+
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+
+	for remaining > 0 {
+		select {
+		case ok := <-resCh:
+			remaining--
+			if ok {
+				acks++
+				if acks >= needed {
+					return true
+				}
+			}
+		case <-timer.C:
+			return false
+		case <-kv.stopCh:
+			return false
+		}
+	}
+	return false
 }
 
 func (kv *KVServer) becomeLeader() {
@@ -595,7 +802,12 @@ func (kv *KVServer) becomeLeader() {
 	for j := range kv.nextLogIndex {
 		kv.nextLogIndex[j] = kv.lastIndex() + 1
 	}
-	go kv.heartbeatLoop(kv.currentTerm)
+	term := kv.currentTerm
+	for i := range kv.peers {
+		if i != kv.me {
+			go kv.replicatePeer(i, term)
+		}
+	}
 }
 
 func (kv *KVServer) startElection() {
@@ -653,13 +865,18 @@ func (kv *KVServer) startElection() {
 func (kv *KVServer) electionTicker() {
 	for !kv.isDead() {
 		timeout := time.Duration(150+rand.Intn(150)) * time.Millisecond
-		time.Sleep(timeout)
-		kv.mu.Lock()
+		timer := time.NewTimer(timeout)
+		select {
+		case <-timer.C:
+		case <-kv.stopCh:
+			timer.Stop()
+			return
+		}
 
+		kv.mu.Lock()
 		if !kv.isDead() && kv.role != Leader && time.Since(kv.lastHeard) >= timeout {
 			kv.startElection()
 		}
-
 		kv.mu.Unlock()
 	}
 }
@@ -688,9 +905,18 @@ func (kv *KVServer) applyOp(op ClientArgs) applyResult {
 }
 
 func (kv *KVServer) applier() {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
 	for !kv.isDead() {
-		kv.mu.Lock()
-		if kv.lastApplied < kv.commitIndex {
+		for !kv.isDead() && kv.lastApplied >= kv.commitIndex {
+			kv.applyCond.Wait()
+		}
+		if kv.isDead() {
+			return
+		}
+
+		for !kv.isDead() && kv.lastApplied < kv.commitIndex {
 			kv.lastApplied++
 			idx := kv.lastApplied
 			res := kv.applyOp(kv.entry(idx).Op)
@@ -701,11 +927,8 @@ func (kv *KVServer) applier() {
 			if kv.lastApplied-kv.snapshotIndex >= compactEvery {
 				kv.compact(kv.lastApplied)
 			}
-			kv.mu.Unlock()
-		} else {
-			kv.mu.Unlock()
-			time.Sleep(10 * time.Millisecond)
 		}
+		kv.applyCond.Broadcast()
 	}
 }
 
@@ -715,24 +938,30 @@ there is saved state. Return promptly; put long running work in
 goroutines spawned here.
 */
 func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
-	_, _, _ = peers, me, dataDir
-	// panic("not implemented yet")
+	kv := &KVServer{
+		peers:       peers,
+		me:          me,
+		dataDir:     dataDir,
+		dedup:       map[ClerkId]dedupEntry{},
+		data:        map[string]string{},
+		votedFor:    -1,
+		log:         []LogEntry{{Term: 0}},
+		role:        Follower,
+		lastHeard:   time.Now(),
+		waiters:     map[int]chan applyResult{},
+		peerCh:      make([]chan struct{}, len(peers)),
+		stopCh:      make(chan struct{}),
+		peerMu:      make([]sync.Mutex, len(peers)),
+		peerClients: make([]*rpc.Client, len(peers)),
+	}
+	kv.applyCond = sync.NewCond(&kv.mu)
+	for i := range kv.peerCh {
+		kv.peerCh[i] = make(chan struct{}, 1)
+	}
 
-	kv := &KVServer{peers: peers, me: me, dataDir: dataDir}
-	kv.dead = 0
-	kv.dedup = map[ClerkId]dedupEntry{}
-	kv.data = map[string]string{}
-	kv.mu = sync.Mutex{}
-	kv.votedFor = -1
-	kv.currentTerm = 0
-	kv.log = []LogEntry{{Term: 0}} // dummy entry at index 0
-	kv.role = Follower
-	kv.lastHeard = time.Now()
-	kv.waiters = map[int]chan applyResult{}
+	os.MkdirAll(dataDir, 0755)
 
-	os.MkdirAll(dataDir, 0755) // owner can read, write, execute; group can read, execute; everyone else can read, execute
-
-	if b, err := os.ReadFile(dataDir + "/snapshot"); err == nil { // load the snapshot for a server to handle crash recovery
+	if b, err := os.ReadFile(dataDir + "/snapshot"); err == nil {
 		var s Snapshot
 		if gob.NewDecoder(bytes.NewReader(b)).Decode(&s) == nil {
 			if s.Data != nil {
@@ -748,13 +977,14 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 		}
 	}
 
-	if f, err := os.Open(dataDir + "/state"); err == nil { // load the state for a server to handle crash recovery
+	if f, err := os.Open(dataDir + "/state"); err == nil {
 		d := gob.NewDecoder(f)
 		var term, voted, sidx int
+		var wgen uint64
 		var lg []LogEntry
 		if d.Decode(&term) == nil && d.Decode(&voted) == nil && d.Decode(&sidx) == nil &&
-			d.Decode(&lg) == nil && len(lg) > 0 {
-			kv.currentTerm, kv.votedFor = term, voted
+			d.Decode(&wgen) == nil && d.Decode(&lg) == nil && len(lg) > 0 {
+			kv.currentTerm, kv.votedFor, kv.walGen = term, voted, wgen
 			switch {
 			case sidx == kv.snapshotIndex:
 				kv.log = lg
@@ -767,6 +997,33 @@ func MakeKVServer(peers []string, me int, dataDir string) *KVServer {
 			}
 		}
 		f.Close()
+	}
+
+	walPath := dataDir + "/wal"
+	if wf, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0644); err == nil {
+		var lenBuf [4]byte
+		var validOffset int64
+		for {
+			if _, err := io.ReadFull(wf, lenBuf[:]); err != nil {
+				break
+			}
+			n := int64(binary.LittleEndian.Uint32(lenBuf[:]))
+			recBytes := make([]byte, n)
+			if _, err := io.ReadFull(wf, recBytes); err != nil {
+				break
+			}
+			var rec walRecord
+			if err := gob.NewDecoder(bytes.NewReader(recBytes)).Decode(&rec); err != nil {
+				break
+			}
+			validOffset += 4 + n
+			if rec.Gen == kv.walGen && rec.Index == kv.lastIndex()+1 {
+				kv.log = append(kv.log, rec.Entry)
+			}
+		}
+		wf.Truncate(validOffset)
+		wf.Seek(validOffset, io.SeekStart)
+		kv.walFile = wf
 	}
 
 	go kv.electionTicker()
@@ -783,7 +1040,6 @@ are required: a retried request with the same key returns the same
 reply as the first time.
 */
 func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
-	// panic("not implemented yet")
 	if kv.isDead() {
 		reply.Err = ErrShutdown
 		return nil
@@ -797,18 +1053,63 @@ func (kv *KVServer) ClientRequest(args ClientArgs, reply *ClientReply) error {
 		return nil
 	}
 
+	if args.Op == OpGet && kv.commitIndex > 0 && kv.termAt(kv.commitIndex) == kv.currentTerm {
+		readIdx := kv.commitIndex
+		term := kv.currentTerm
+		kv.mu.Unlock()
+
+		if !kv.confirmLeader(term) {
+			if kv.isDead() {
+				reply.Err = ErrShutdown
+			} else {
+				reply.Err = ErrWrongLeader
+			}
+			return nil
+		}
+
+		kv.mu.Lock()
+		for !kv.isDead() && kv.lastApplied < readIdx && kv.role == Leader && kv.currentTerm == term {
+			kv.applyCond.Wait()
+		}
+		if kv.isDead() {
+			kv.mu.Unlock()
+			reply.Err = ErrShutdown
+			return nil
+		}
+		if kv.role != Leader || kv.currentTerm != term {
+			kv.mu.Unlock()
+			reply.Err = ErrWrongLeader
+			return nil
+		}
+		v, ok := kv.data[args.Key]
+		kv.mu.Unlock()
+		reply.Value = v
+		if ok {
+			reply.Err = OK
+		} else {
+			reply.Err = ErrNoKey
+		}
+		return nil
+	}
+
 	if last, ok := kv.dedup[args.ClerkId]; ok && args.Seq <= last.Seq {
 		reply.Value, reply.Err = last.Value, last.Err
 		kv.mu.Unlock()
 		return nil
 	}
 
-	kv.log = append(kv.log, LogEntry{Term: kv.currentTerm, Op: args})
-	kv.persist()
+	entry := LogEntry{Term: kv.currentTerm, Op: args}
+	kv.log = append(kv.log, entry)
 	idx := kv.lastIndex()
+	kv.persistAppend(idx, []LogEntry{entry})
+
 	if len(kv.peers) == 1 {
 		kv.commitIndex = idx
+		kv.applyCond.Broadcast()
+	} else {
+		kv.notifyPeers()
 	}
+
 	ch := make(chan applyResult, 1)
 	kv.waiters[idx] = ch
 	kv.mu.Unlock()
@@ -846,9 +1147,25 @@ Kill.
 */
 func (kv *KVServer) Kill() {
 	atomic.StoreInt32(&kv.dead, 1)
+	kv.stopOnce.Do(func() { close(kv.stopCh) })
+
 	kv.mu.Lock()
 	kv.failWaiters(-1)
+	kv.applyCond.Broadcast()
+	if kv.walFile != nil {
+		kv.walFile.Close()
+		kv.walFile = nil
+	}
 	kv.mu.Unlock()
+
+	for i := range kv.peerMu {
+		kv.peerMu[i].Lock()
+		if kv.peerClients[i] != nil {
+			kv.peerClients[i].Close()
+			kv.peerClients[i] = nil
+		}
+		kv.peerMu[i].Unlock()
+	}
 }
 
 func (kv *KVServer) isDead() bool {
@@ -868,9 +1185,10 @@ type Clerk struct {
 	servers []string
 	id      ClerkId
 	seq     uint64
-	leader  int // This is the index of the leader server in servers ^
+	leader  int // This is the index of the leader server in servers
 
-	/* Add your state here. */
+	connMu []sync.Mutex
+	conns  []*rpc.Client
 }
 
 /*
@@ -880,7 +1198,11 @@ value from crypto/rand is the usual answer. A per process counter
 alone is not enough; see the P2 Piazza thread.
 */
 func MakeClerk(servers []string) *Clerk {
-	ck := &Clerk{servers: servers}
+	ck := &Clerk{
+		servers: servers,
+		connMu:  make([]sync.Mutex, len(servers)),
+		conns:   make([]*rpc.Client, len(servers)),
+	}
 	max := new(big.Int).Lsh(big.NewInt(1), 64)
 
 	n, err := crand.Int(crand.Reader, max)
@@ -889,9 +1211,33 @@ func MakeClerk(servers []string) *Clerk {
 	}
 
 	ck.id = ClerkId(n.Uint64())
-	ck.mu = sync.Mutex{}
-	ck.leader = 0
 	return ck
+}
+
+func (ck *Clerk) getClient(idx int) (*rpc.Client, bool) {
+	ck.connMu[idx].Lock()
+	defer ck.connMu[idx].Unlock()
+
+	if ck.conns[idx] != nil {
+		return ck.conns[idx], true
+	}
+
+	conn, err := net.DialTimeout("tcp", ck.servers[idx], 100*time.Millisecond)
+	if err != nil {
+		return nil, false
+	}
+	c := rpc.NewClient(conn)
+	ck.conns[idx] = c
+	return c, false
+}
+
+func (ck *Clerk) dropClient(idx int, c *rpc.Client) {
+	ck.connMu[idx].Lock()
+	if ck.conns[idx] == c {
+		ck.conns[idx] = nil
+		c.Close()
+	}
+	ck.connMu[idx].Unlock()
 }
 
 /*
