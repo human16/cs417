@@ -63,7 +63,7 @@ type LogEntry struct {
 	Op   ClientArgs
 }
 
-type walRecord struct {
+type walRecord struct { // Write-Ahead Log that records changes to the disk before applied.
 	Gen   uint64
 	Index int
 	Entry LogEntry
