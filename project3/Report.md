@@ -33,7 +33,17 @@ Leader cut off into a minority: The majority nodes elects a new leader and keeps
 Follower offline, then rejoins: The follower restarts from its on-disk state. The leader's nextLogIndex backs up until the logs match, then fills in the missing entries. If those entries were compacted, the leader sends InstallSnapshot, and the follower installs the snapshot instead. A follower that rejoins with an empty disk goes through the same process.
 All servers restart at once: Each loads its snapshot and log from disk, and an election follows after the first timeout. Committed entries are on a majority of disks, so they survive. The applied state is rebuilt by reviewing the log or snapshot once a leader commits something in its new term. Clients will block or keep retrying until a majority is back.
 
-(insert information about performance here)
+
+Compared to P2, performance took a significant hit going down from a high score of 19605 SGD steps per second to only 511.2 in P3.
+This significance drop in performance comes from P2 running entirely on memory, and P3 having to switch to disk writes and more logic that has to be followed because of the additional election logic that was added for this project that now takes longer to establish a consensus.
+
+The performance results are:
+=== RUN   TestPerf
+    perf_test.go:53: P3 perf scenario: 3 server cluster, 10 dim SGD, 10s budget
+    perf_test.go:113: PERF  sgd_steps_per_sec=511.2  commits_per_sec=0.0
+--- PASS: TestPerf (11.01s)
+PASS
+ok  	cs417/p3	11.020s
 
 
 
