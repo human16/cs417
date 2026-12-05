@@ -1,6 +1,6 @@
 === RUN   TestPerf
     perf_test.go:53: P3 perf scenario: 3 server cluster, 10 dim SGD, 10s budget
-    perf_test.go:113: PERF  sgd_steps_per_sec=511.2  commits_per_sec=0.0
+    perf_test.go:113: PERF  sgd_steps_per_sec=639.3  commits_per_sec=0.0
 --- PASS: TestPerf (11.01s)
 PASS
 ok  	cs417/p3	11.020s
